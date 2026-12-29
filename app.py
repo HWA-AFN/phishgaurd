@@ -2,10 +2,19 @@ import base64
 import ipaddress
 import os
 from datetime import datetime, timezone
+from io import BytesIO
+from uuid import uuid4
 from urllib.parse import urlparse
 
 import requests
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, send_file
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
+from xml.sax.saxutils import escape
 
 app = Flask(__name__)
 
@@ -243,6 +252,124 @@ def scan():
     result = analyze(data.get("url", ""))
     return jsonify(result), 400 if "error" in result else 200
 
+
+
+@app.post("/api/scan-report")
+def scan_report():
+    """Create a downloadable PDF from the scan result already shown in the browser."""
+    data = request.get_json(silent=True) or {}
+    required = ("url", "host", "score", "label", "summary")
+    if any(key not in data for key in required):
+        return jsonify({"error": "The scan result is incomplete. Run the scan again."}), 400
+
+    try:
+        score = max(0, min(100, int(data.get("score", 0))))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid scan score."}), 400
+
+    report_id = "PGF-" + uuid4().hex[:10].upper()
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm,
+        topMargin=17*mm, bottomMargin=17*mm,
+        title="PhishGuard Feather Scan Report",
+        author="PhishGuard Feather"
+    )
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="Brand", parent=styles["Title"], fontName="Helvetica-Bold",
+                              fontSize=20, leading=24, textColor=colors.HexColor("#2457c5"),
+                              alignment=TA_CENTER, spaceAfter=3))
+    styles.add(ParagraphStyle(name="SubBrand", parent=styles["Normal"], fontSize=9,
+                              textColor=colors.HexColor("#64748b"), alignment=TA_CENTER,
+                              spaceAfter=16))
+    styles.add(ParagraphStyle(name="SectionPG", parent=styles["Heading2"], fontSize=12,
+                              leading=15, textColor=colors.HexColor("#1e3a8a"),
+                              spaceBefore=12, spaceAfter=6))
+    styles.add(ParagraphStyle(name="BodyPG", parent=styles["BodyText"], fontSize=9,
+                              leading=13, spaceAfter=4))
+    styles.add(ParagraphStyle(name="SmallPG", parent=styles["BodyText"], fontSize=8,
+                              leading=11, textColor=colors.HexColor("#64748b")))
+    story = [
+        Paragraph("PHISHGUARD FEATHER", styles["Brand"]),
+        Paragraph("KNOW THE LINK. BEFORE YOU CLICK.", styles["SubBrand"]),
+        Paragraph("SCAN REPORT", styles["Heading1"]),
+    ]
+    checked = data.get("checked_at", "")
+    try:
+        checked_display = datetime.fromisoformat(checked.replace("Z", "+00:00")).astimezone().strftime("%d %b %Y, %I:%M:%S %p %Z")
+    except (ValueError, AttributeError):
+        checked_display = str(checked) or "Not provided"
+    meta = [
+        ["Report ID", report_id],
+        ["Scanned URL", str(data.get("url", ""))],
+        ["Hostname", str(data.get("host", ""))],
+        ["Date and time", checked_display],
+    ]
+    meta_table = Table([[Paragraph(f"<b>{escape(a)}</b>", styles["BodyPG"]),
+                         Paragraph(escape(b), styles["BodyPG"])] for a,b in meta],
+                       colWidths=[34*mm, 130*mm])
+    meta_table.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (0,-1), colors.HexColor("#eff4ff")),
+        ("BOX", (0,0), (-1,-1), .5, colors.HexColor("#dbe4f0")),
+        ("INNERGRID", (0,0), (-1,-1), .35, colors.HexColor("#dbe4f0")),
+        ("VALIGN", (0,0), (-1,-1), "TOP"),
+        ("LEFTPADDING", (0,0), (-1,-1), 7), ("RIGHTPADDING", (0,0), (-1,-1), 7),
+        ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6),
+    ]))
+    story += [meta_table, Paragraph("RISK ASSESSMENT", styles["SectionPG"])]
+    score_color = "#dc3545" if score >= 45 else "#d18a18" if score >= 20 else "#16865b"
+    score_table = Table([[Paragraph(f'<font color="{score_color}"><b>{score}/100</b></font>',
+                                     ParagraphStyle("ScorePG", parent=styles["Heading1"], fontSize=22)),
+                          Paragraph(f"<b>{escape(str(data.get('label','Assessment')))}</b><br/>{escape(str(data.get('summary','')))}",
+                                    styles["BodyPG"])]],
+                        colWidths=[35*mm, 129*mm])
+    score_table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),colors.HexColor("#f7f9fc")),
+                                     ("BOX",(0,0),(-1,-1),.5,colors.HexColor("#dbe4f0")),
+                                     ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+                                     ("LEFTPADDING",(0,0),(-1,-1),8),("RIGHTPADDING",(0,0),(-1,-1),8),
+                                     ("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),8)]))
+    story.append(score_table)
+    story.append(Paragraph("URL PATTERN FINDINGS", styles["SectionPG"]))
+    findings = data.get("findings") or []
+    if findings:
+        for item in findings[:30]:
+            title = escape(str(item.get("title", "Finding")))
+            detail = escape(str(item.get("detail", "")))
+            source = escape(str(item.get("source", "URL pattern")))
+            story.append(KeepTogether([Paragraph(f"<b>{title}</b> <font color='#64748b'>({source})</font>", styles["BodyPG"]),
+                                       Paragraph(detail, styles["SmallPG"]), Spacer(1, 4)]))
+    else:
+        story.append(Paragraph("No URL-pattern findings were recorded for this scan.", styles["BodyPG"]))
+    story.append(Paragraph("THREAT INTELLIGENCE", styles["SectionPG"]))
+    intel = data.get("threat_intelligence") or []
+    if intel:
+        rows = [[Paragraph("<b>Provider</b>", styles["BodyPG"]),
+                 Paragraph("<b>Result</b>", styles["BodyPG"])]]
+        for item in intel[:10]:
+            rows.append([Paragraph(escape(str(item.get("provider",""))), styles["BodyPG"]),
+                         Paragraph(escape(str(item.get("message", item.get("status","")))), styles["BodyPG"])])
+        t = Table(rows, colWidths=[55*mm,109*mm])
+        t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#eff4ff")),
+                               ("GRID",(0,0),(-1,-1),.35,colors.HexColor("#dbe4f0")),
+                               ("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),7),
+                               ("RIGHTPADDING",(0,0),(-1,-1),7),("TOPPADDING",(0,0),(-1,-1),6),
+                               ("BOTTOMPADDING",(0,0),(-1,-1),6)]))
+        story.append(t)
+    else:
+        story.append(Paragraph("No provider results were included in this report.", styles["BodyPG"]))
+    story += [
+        Paragraph("ANALYSIS METHOD", styles["SectionPG"]),
+        Paragraph(escape(str(data.get("method", "URL heuristics and configured reputation checks"))), styles["BodyPG"]),
+        Paragraph("IMPORTANT LIMITATIONS", styles["SectionPG"]),
+        Paragraph(escape(str(data.get("disclaimer", "This is a preliminary assessment only. A low score does not guarantee that a website is safe."))), styles["BodyPG"]),
+        Spacer(1, 8),
+        Paragraph("Educational project report generated by PhishGuard Feather. Verify links independently and never enter sensitive information through unexpected links.",
+                  styles["SmallPG"]),
+    ]
+    doc.build(story)
+    buffer.seek(0)
+    return send_file(buffer, mimetype="application/pdf", as_attachment=True,
+                     download_name=f"phishguard-feather-{report_id.lower()}.pdf")
 
 @app.get("/health")
 def health():
